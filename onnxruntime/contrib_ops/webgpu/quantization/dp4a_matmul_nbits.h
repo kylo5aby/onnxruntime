@@ -31,7 +31,8 @@ class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram
 class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
  public:
   DP4AMatMulNBitsProgram(uint32_t block_size, uint32_t nbits, bool has_zero_points, bool has_bias, bool has_weight_idx,
-                         bool has_weight_idx_indirect, bool is_qualcomm, bool acc_f32, bool has_qlora_up = false)
+                         bool has_weight_idx_indirect, bool is_qualcomm, bool acc_f32, uint32_t group_m,
+                         bool has_qlora_up = false)
       : Program{has_qlora_up ? "DP4AMatMulNBitsQLoRAUp" : "DP4AMatMulNBits"},
         block_size_(block_size),
         nbits_(nbits),
@@ -41,6 +42,7 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
         has_weight_idx_indirect_(has_weight_idx_indirect),
         is_qualcomm_(is_qualcomm),
         acc_f32_(acc_f32),
+        group_m_(group_m),
         has_qlora_up_(has_qlora_up) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
@@ -60,6 +62,8 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
   bool has_weight_idx_indirect_;
   bool is_qualcomm_;
   bool acc_f32_;
+  // M-tiles walked per N-tile before advancing N; 1 is the plain N-fastest order.
+  uint32_t group_m_;
   bool has_qlora_up_;
 };
 
