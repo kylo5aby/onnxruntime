@@ -19,8 +19,6 @@ using namespace onnxruntime::webgpu;
 struct DP4AQuantizedInput {
   std::optional<Tensor> values;
   std::optional<Tensor> scales;
-  // K elements per A scale: 128 for the blockwise kernels, K for per-channel. 0 until quantized.
-  uint32_t a_block_size{0};
 };
 
 class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram> {
@@ -28,13 +26,6 @@ class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram
   DP4AMatMulQuantizeProgram() : Program{"DP4AMatMulQuantize"} {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_size", ProgramUniformVariableDataType::Uint32});
-};
-
-class DP4AMatMulQuantizePerTokenProgram final : public Program<DP4AMatMulQuantizePerTokenProgram> {
- public:
-  DP4AMatMulQuantizePerTokenProgram() : Program{"DP4AMatMulQuantizePerToken"} {}
-  Status GenerateShaderCode(ShaderHelper& sh) const override;
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"K4", ProgramUniformVariableDataType::Uint32});
 };
 
 class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {

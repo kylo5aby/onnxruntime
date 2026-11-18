@@ -42,8 +42,8 @@
 // this shader require A to be int8 quantized with block size 128. B is regular
 // matmulnbits input with block size 32.
 //
-// per_channel: B has one scale per column (block_size == K) and A one per row, so the
-// whole K is accumulated in int32 and both scales are applied once at the end.
+// per_channel: B has one scale per column (block_size == K), so each 128-element A block
+// is accumulated in int32 and rescaled by its A scale; the B scale is applied once at the end.
 // Requires no zero points; only implemented for the 16-lane subtile layout (!is_qualcomm).
 
 #if qc_wave128
@@ -61,9 +61,7 @@ const tile_size_k_vec = 2;
 
 // Shared memory
 var<workgroup> tile_A : array<array<vec4<u32>, tile_m>, tile_size_k_vec>;                     // tile_m x 32
-#if !per_channel
 var<workgroup> scale_A : array<output_element_t, tile_m>;                                     // tile_m x 1
-#endif
 var<workgroup> tile_B : array<array<vec4<u32>, tile_n>, tile_size_k_vec>;                     // tile_n x 32
 #if !per_channel
 var<workgroup> scale_B : array<output_element_t, tile_n>;                                     // tile_n x 1
@@ -81,13 +79,11 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
         return;
     }
     tile_A[col][row] = a.getByOffset(batch*uniforms.M*uniforms.K16+a_global*uniforms.K16+kidx_v+col);
-#if !per_channel
     // A 128-value quantization block shares its scale across four 32-value K tiles.
     if (col == 0 && kidx_v % 8u == 0u)
     {
         scale_A[row] = scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8);
     }
-#endif
 }
 
 #if n_bits == 4
@@ -315,7 +311,7 @@ $MAIN {
         workgroupBarrier();
 
 #if per_channel
-        // Compute phase (per_channel): 16 x 32 x 16 subtile, int32 accumulation, no scales.
+        // Compute phase (per_channel): 16 x 32 x 16 subtile, int32 accumulation within an A block.
         var own_a0: vec4<u32> = tile_A[0][base_A + a_idx];
         var own_a1: vec4<u32> = tile_A[1][base_A + a_idx];
         if (sg_size == 16)
@@ -364,6 +360,20 @@ $MAIN {
             lane_iacc4[1] += DP8AI(own_a0, tile_B[0][base_B + 13], own_a1, tile_B[1][base_B + 13]);
             lane_iacc4[2] += DP8AI(own_a0, tile_B[0][base_B + 14], own_a1, tile_B[1][base_B + 14]);
             lane_iacc4[3] += DP8AI(own_a0, tile_B[0][base_B + 15], own_a1, tile_B[1][base_B + 15]);
+        }
+        // Last 32-value K tile of a 128-value A block: apply the block's A scale.
+        // scale_A is only overwritten by the next block's load, after the barrier below.
+        if ((kidx_v + tile_size_k_vec) % 8u == 0u)
+        {
+            let own_scale_a = f32(scale_A[base_A + a_idx]);
+            lane_output1 += vec4<f32>(lane_iacc1) * own_scale_a;
+            lane_output2 += vec4<f32>(lane_iacc2) * own_scale_a;
+            lane_output3 += vec4<f32>(lane_iacc3) * own_scale_a;
+            lane_output4 += vec4<f32>(lane_iacc4) * own_scale_a;
+            lane_iacc1 = vec4<i32>(0);
+            lane_iacc2 = vec4<i32>(0);
+            lane_iacc3 = vec4<i32>(0);
+            lane_iacc4 = vec4<i32>(0);
         }
 #else
         // Compute phase: Perform matmul for this subtile 16 x 32 x 16.
@@ -557,7 +567,7 @@ $MAIN {
     if (a_global < uniforms.M && b_global < uniforms.N)
     {
 #if per_channel
-        // Apply the per-row A scale and the per-column B scales ([N] per weight) once.
+        // Apply the per-column B scales ([N] per weight) once.
 #if has_weight_idx
 #if has_weight_idx_indirect
         let actual_weight_idx_scale = weight_index_indirect[uniforms.weight_idx];
@@ -568,7 +578,6 @@ $MAIN {
 #else
         let b_scale_base = b_global;
 #endif
-        let scale_a_row = f32(scales_a.getByOffset(batch * uniforms.M + a_global));
         let scale_b1 = vec4<f32>(f32(scales_b.getByOffset(b_scale_base)), f32(scales_b.getByOffset(b_scale_base + 1)),
                                  f32(scales_b.getByOffset(b_scale_base + 2)), f32(scales_b.getByOffset(b_scale_base + 3)));
         let scale_b2 = vec4<f32>(f32(scales_b.getByOffset(b_scale_base + 4)), f32(scales_b.getByOffset(b_scale_base + 5)),
@@ -577,10 +586,10 @@ $MAIN {
                                  f32(scales_b.getByOffset(b_scale_base + 10)), f32(scales_b.getByOffset(b_scale_base + 11)));
         let scale_b4 = vec4<f32>(f32(scales_b.getByOffset(b_scale_base + 12)), f32(scales_b.getByOffset(b_scale_base + 13)),
                                  f32(scales_b.getByOffset(b_scale_base + 14)), f32(scales_b.getByOffset(b_scale_base + 15)));
-        lane_output1 = vec4<f32>(lane_iacc1) * scale_a_row * scale_b1;
-        lane_output2 = vec4<f32>(lane_iacc2) * scale_a_row * scale_b2;
-        lane_output3 = vec4<f32>(lane_iacc3) * scale_a_row * scale_b3;
-        lane_output4 = vec4<f32>(lane_iacc4) * scale_a_row * scale_b4;
+        lane_output1 *= scale_b1;
+        lane_output2 *= scale_b2;
+        lane_output3 *= scale_b3;
+        lane_output4 *= scale_b4;
 #endif
 #if is_qualcomm
  #if has_bias

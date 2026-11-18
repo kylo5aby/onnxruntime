@@ -126,8 +126,8 @@ void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool h
   InlinedVector<float> bias(N);
   InlinedVector<uint8_t> zero_points(N);
 
-  // Deterministic, aperiodic values; the row maxima land on distinct activations so the
-  // per-token quantization has no exact .5 ties except by coincidence.
+  // Deterministic, aperiodic values; the block maxima land on distinct activations so the
+  // A quantization has no exact .5 ties except by coincidence.
   uint32_t seed = 12345u;
   auto next = [&seed]() {
     seed = seed * 1664525u + 1013904223u;
@@ -164,9 +164,8 @@ void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool h
     std::transform(bias.begin(), bias.end(), bias.begin(), round_f16);
   }
 
-  // Reference: int8 A (absmax / 127 per A block), exact int32 dot per block, f32 rescale per block.
-  // Zero points disable the per-channel path, so that case uses the blockwise kernel's 128-element A blocks.
-  const int64_t a_block = has_zero_points ? 128 : K;
+  // Reference: int8 A (absmax / 127 per 128-element A block), exact int32 dot per block, f32 rescale per block.
+  const int64_t a_block = 128;
   InlinedVector<float> expected(M * N);
   InlinedVector<int32_t> a_q(K);
   InlinedVector<float> scale_a(K / a_block);

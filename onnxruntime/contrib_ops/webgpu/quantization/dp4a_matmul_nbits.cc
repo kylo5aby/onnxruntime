@@ -18,16 +18,6 @@ Status DP4AMatMulQuantizeProgram::GenerateShaderCode(ShaderHelper& shader) const
                              WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales, scales));
 }
 
-Status DP4AMatMulQuantizePerTokenProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
-  const auto& scales = shader.AddOutput("scales", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
-  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize_per_token.wgsl.template",
-                             WGSL_TEMPLATE_VARIABLE(a, a),
-                             WGSL_TEMPLATE_VARIABLE(output, output),
-                             WGSL_TEMPLATE_VARIABLE(scales, scales));
-}
-
 Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
   const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform);
@@ -139,43 +129,26 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
   const bool per_channel = !use_k_parallel_program && block_size == K && !has_zero_points &&
                            !is_qualcomm && (nbits == 4 || nbits == 8);
 
-  // Activation quantization. The per-channel path needs one scale per row; the blockwise
-  // kernels one per 128 K elements. The two layouts are not interchangeable, so a shared
-  // workspace produced with the other granularity is re-quantized.
+  // Activation quantization: one scale per 128 K elements for every DP4A kernel.
   constexpr uint32_t kBlockSizeA = 128;
-  const uint32_t a_block_size = per_channel ? K : kBlockSizeA;
   DP4AQuantizedInput local_input;
   auto& input = quantized_input ? *quantized_input : local_input;
-  if (!input.values || input.a_block_size != a_block_size) {
+  if (!input.values) {
+    DP4AMatMulQuantizeProgram quantize_program;
+    quantize_program.SetWorkgroupSize(64);
+    uint32_t tile_size = 64 * kVec4Components;
+    quantize_program.SetDispatchGroupSize((batch_count * M * K + tile_size - 1) / tile_size, 1, 1);
     TensorShape a_quant_shape{batch_count, M, K / kU32Components};
     Tensor a_quant = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), a_quant_shape);
-    Tensor a_scale;
-    if (per_channel) {
-      DP4AMatMulQuantizePerTokenProgram quantize_program;
-      quantize_program.SetWorkgroupSize(256);
-      quantize_program.SetDispatchGroupSize(batch_count * M, 1, 1);
-      a_scale = context.CreateGPUTensor(a->DataType(), TensorShapeVector({batch_count, M}));
-      quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
-          .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
-                       {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})
-          .AddUniformVariable({K / kU32Components});
-      ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
-    } else {
-      DP4AMatMulQuantizeProgram quantize_program;
-      quantize_program.SetWorkgroupSize(64);
-      uint32_t tile_size = 64 * kVec4Components;
-      quantize_program.SetDispatchGroupSize((batch_count * M * K + tile_size - 1) / tile_size, 1, 1);
-      TensorShapeVector a_scales_dims({batch_count, 1, M, K / kBlockSizeA});
-      a_scale = context.CreateGPUTensor(a->DataType(), a_scales_dims);
-      quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
-          .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
-                       {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})
-          .AddUniformVariable({batch_count * M * K / kU32Components});
-      ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
-    }
+    TensorShapeVector a_scales_dims({batch_count, 1, M, K / kBlockSizeA});
+    Tensor a_scale = context.CreateGPUTensor(a->DataType(), a_scales_dims);
+    quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
+        .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
+                     {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})
+        .AddUniformVariable({batch_count * M * K / kU32Components});
+    ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
     input.values.emplace(std::move(a_quant));
     input.scales.emplace(std::move(a_scale));
-    input.a_block_size = a_block_size;
   }
   const auto& a_quant = *input.values;
   const auto& a_scale = *input.scales;

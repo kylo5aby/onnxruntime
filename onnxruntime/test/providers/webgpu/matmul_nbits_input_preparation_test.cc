@@ -119,8 +119,6 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
       }
       const void* quantized_values = nullptr;
       const void* quantized_scales = nullptr;
-      uint32_t previous_a_block_size = 0;
-      const bool per_channel_available = context.AdapterInfo().vendor != std::string_view{"qualcomm"};
       const uint32_t num_projections = subgroup_matrix ? 2 : 4;
       for (uint32_t projection = 0; projection < num_projections; ++projection) {
         const uint32_t N = subgroup_matrix ? 64 : (projection == 0 ? 16 : 64);
@@ -144,16 +142,14 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
               context, &shared, 0, nullptr, &workspace));
           ASSERT_TRUE(workspace.values.has_value());
           ASSERT_TRUE(workspace.scales.has_value());
-          const uint32_t expected_a_block_size = projection == 2 && per_channel_available ? K : 128;
-          EXPECT_EQ(workspace.a_block_size, expected_a_block_size);
-          const bool expect_reuse = projection != 0 && expected_a_block_size == previous_a_block_size;
-          if (expect_reuse) {
+          // Every DP4A kernel, including per-channel weights, shares the 128-block A quantization.
+          if (projection == 0) {
+            quantized_values = workspace.values->DataRaw();
+            quantized_scales = workspace.scales->DataRaw();
+          } else {
             EXPECT_EQ(workspace.values->DataRaw(), quantized_values);
             EXPECT_EQ(workspace.scales->DataRaw(), quantized_scales);
           }
-          quantized_values = workspace.values->DataRaw();
-          quantized_scales = workspace.scales->DataRaw();
-          previous_a_block_size = workspace.a_block_size;
           ASSERT_STATUS_OK(quantization::ApplyDP4AMatrixMatMulNBits(
               &a, &b, &scales, nullptr, nullptr, 1, M, M, N, K, block_size, blocks, 4, bits, context, &fresh, 0));
         }

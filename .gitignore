@@ -1,6 +1,9 @@
 # build, distribute, and bins (+ python proto bindings)
 build.*/
 build
+build.*/
+build-wheel-agility-Nov-17.*/
+build-wheel-agility-Nov-17
 build_*/
 .build_debug/*
 .build_release/*
