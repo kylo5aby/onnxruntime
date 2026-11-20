@@ -266,27 +266,27 @@ struct MatMulNBitsTiling {
 };
 
 // Workgroup tile of the int8 8x16x32 kernel. Staging 64 K-elements of B per barrier pair halves the per-step
-// overhead of a 32-element step.
+// overhead of a 32-element step. Its workgroup memory (one K step of B plus one [64, 16] int32 result column,
+// 8 KB) is within the 16 KB every WebGPU device provides.
 constexpr uint32_t kInt8TileM = 64;
 constexpr uint32_t kInt8TileN = 64;
 constexpr uint32_t kInt8TileK = 64;
-constexpr uint32_t kInt8SgMatN = 16;
-// The int8 kernel keeps one K step of int8 B weights and one subgroup-matrix column of int32 results in
-// workgroup memory. Keeping this small matters: occupancy is bound by workgroup memory.
-constexpr uint32_t kInt8WorkgroupStorageSize =
-    kInt8TileN * kInt8TileK + kInt8TileM * kInt8SgMatN * static_cast<uint32_t>(sizeof(int32_t));
 // An int32 accumulator sums K products of magnitude at most 127 * 128, which cannot overflow up to this K.
 constexpr uint32_t kInt8MaxK = 131072;
 // Workgroups sharing an N-tile run close together, so the whole int8 A of a dispatch is re-read once per N-tile.
 // Large-M inputs are split into dispatches over even ranges of M-tiles whose A stays within this size, so the
-// re-reads hit the cache. Each extra dispatch has a fixed cost, so the bound is not set lower than needed.
-// Measured on Intel Arc B390 (Vulkan) for K = 3840 and 10240.
+// re-reads hit the cache. Each extra dispatch has a fixed cost that grows with K, so a segment never has fewer
+// than kInt8MinSegmentMTiles M-tiles: for long K, fewer and larger segments are faster even though their A no
+// longer fits. Measured on Intel Arc B390 (Vulkan) for K = 3840, 10240 and 32768.
 constexpr uint64_t kInt8MaxSegmentABytes = 12'000'000;
+constexpr uint64_t kInt8MinSegmentMTiles = 16;
 
 MatMulNBitsTiling SelectMatMulNBitsTiling(const SubgroupMatrixConfig& config,
                                           uint32_t M, uint32_t N, uint32_t K, bool has_bias) {
   if (config.Is(8, 16, 32)) {
-    return {kInt8TileM, kInt8TileN, kInt8TileK, kInt8TileM / config.M * config.subgroupSize};
+    // The K loop does not mask a partial K step. K is a multiple of 32.
+    const uint32_t tile_k = K % kInt8TileK == 0 ? kInt8TileK : 32;
+    return {kInt8TileM, kInt8TileN, tile_k, kInt8TileM / config.M * config.subgroupSize};
   }
   if (config.Is(8, 16, 16)) {
     if (!has_bias) {
@@ -463,7 +463,8 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
   // The int8 kernel splits large M into even ranges of M-tiles (see kInt8MaxSegmentABytes).
   uint32_t num_segments = 1;
   if (is_int8) {
-    const uint64_t max_segment_m_tiles = std::max<uint64_t>(1, kInt8MaxSegmentABytes / (uint64_t{tile_m} * K));
+    const uint64_t max_segment_m_tiles =
+        std::max(kInt8MinSegmentMTiles, kInt8MaxSegmentABytes / (uint64_t{tile_m} * K));
     num_segments = static_cast<uint32_t>(CeilDiv(uint64_t{num_M_tile}, max_segment_m_tiles));
   }
   const uint32_t m_tiles_per_segment = CeilDiv(num_M_tile, num_segments);
@@ -614,9 +615,7 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
 
   if (int8_per_channel) {
     // The kernel quantizes A to int8, which matches accuracy level 4 only.
-    // The K loop does not mask a partial K step.
-    if (accuracy_level != 4 || K % kInt8TileK != 0 || K > kInt8MaxK ||
-        context.DeviceLimits().maxComputeWorkgroupStorageSize < kInt8WorkgroupStorageSize) {
+    if (accuracy_level != 4 || K > kInt8MaxK) {
       return false;
     }
     constexpr auto kI8 = wgpu::SubgroupMatrixComponentType::I8;
