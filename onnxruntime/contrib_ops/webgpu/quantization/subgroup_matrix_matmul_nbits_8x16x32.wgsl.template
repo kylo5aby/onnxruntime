@@ -11,9 +11,10 @@
 // A: int8, quantized per row and prepacked (QuantizePrepackProgram), four values per u32.
 // B: 4-bit or 8-bit quantized, converted to int8 into workgroup memory (tile_b).
 //
-// Each workgroup handles one (M-tile, N-tile) pair. The number of subgroups per workgroup must
-// equal kTileM / sg_mat_m. A dispatch may cover only a range of M-tiles starting at
-// uniforms.m_tile_offset.
+// Each workgroup handles one (M-tile, N-tile) pair. Each subgroup computes kSgMatPerSgM adjacent row blocks of
+// sg_mat_m rows across all kTileN columns, so the number of subgroups per workgroup must equal
+// kTileM / (sg_mat_m * kSgMatPerSgM). Every B subgroup matrix loaded from workgroup memory feeds kSgMatPerSgM
+// multiply-accumulates. A dispatch may cover only a range of M-tiles starting at uniforms.m_tile_offset.
 //
 // int8 subgroup matrices are loaded from u32 arrays. Their offsets and strides count u32 words.
 
@@ -22,6 +23,7 @@
 #param sg_mat_k
 #param sg_mat_m
 #param sg_mat_n
+#param subgroup_m_blocks
 #param tile_k
 #param tile_m
 #param tile_n
@@ -52,6 +54,7 @@ const kSgMatLeftWords : u32 = kSgMatDimM * kWordsPerSgMatK;    // Words per left
 const kSgMatCountM : u32 = kTileM / kSgMatDimM;                // Number of subgroup matrices per tile along M
 const kSgMatCountN : u32 = kTileN / kSgMatDimN;                // Number of subgroup matrices per tile along N
 const kSgMatCountK : u32 = kTileK / kSgMatDimK;                // Subgroup matrix K steps per K step
+const kSgMatPerSgM : u32 = u32(subgroup_m_blocks);             // Row blocks per subgroup
 
 alias SgMatLeft = subgroup_matrix_left<i8, sg_mat_k, sg_mat_m>;
 alias SgMatRight = subgroup_matrix_right<i8, sg_mat_n, sg_mat_k>;
@@ -91,9 +94,15 @@ $MAIN {
   // Read K once so the loop condition doesn't re-read the uniform buffer on every iteration.
   let K = uniforms.K;
   let sg_idx = u32(local_idx / sg_size);
-  var sg_mat_offset_a = (m_tile * kSgMatCountM + sg_idx) * (K / kSgMatDimK) * kSgMatLeftWords;
+  // Row blocks of a subgroup are adjacent. In the prepacked A, consecutive row blocks are K / kSgMatDimK subgroup
+  // matrices apart.
+  let first_row_block = m_tile * kSgMatCountM + sg_idx * kSgMatPerSgM;
+  let a_row_block_words = (K / kSgMatDimK) * kSgMatLeftWords;
+  var sg_mat_offset_a = first_row_block * a_row_block_words;
 
-  var sg_mat_acc : array<SgMatResult, kSgMatCountN>;
+  // Accumulator of row block i and column block n is sg_mat_acc[i * kSgMatCountN + n].
+  var sg_mat_acc : array<SgMatResult, kSgMatPerSgM * kSgMatCountN>;
+  var sg_mat_a : array<SgMatLeft, kSgMatPerSgM>;
   for (var k_idx : u32 = 0; k_idx < K; k_idx += kTileK) {
     let k_pack_idx = k_idx / kElementsPerPack;
     for (var load_unit = local_idx; load_unit < kTileN * kPacksPerTileK; load_unit += workgroup_size_x) {
@@ -112,28 +121,36 @@ $MAIN {
     workgroupBarrier();
 
     for (var sg_mat_k_idx = 0u; sg_mat_k_idx < kSgMatCountK; sg_mat_k_idx++) {
-      var sg_mat_a : SgMatLeft = subgroupMatrixLoad<SgMatLeft, row_major>(&input_a,
-                                                                          sg_mat_offset_a,
-                                                                          kWordsPerSgMatK);
+      for (var i = 0u; i < kSgMatPerSgM; i++) {
+        sg_mat_a[i] = subgroupMatrixLoad<SgMatLeft, row_major>(&input_a,
+                                                               sg_mat_offset_a + i * a_row_block_words,
+                                                               kWordsPerSgMatK);
+      }
       sg_mat_offset_a += kSgMatLeftWords;
 
       for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
         var sg_mat_b : SgMatRight = subgroupMatrixLoad<SgMatRight, col_major>(
             &tile_b, sg_mat_n_idx * kSgMatDimN * kWordsPerTileK + sg_mat_k_idx * kWordsPerSgMatK, kWordsPerTileK);
-        sg_mat_acc[sg_mat_n_idx] = subgroupMatrixMultiplyAccumulate(sg_mat_a, sg_mat_b, sg_mat_acc[sg_mat_n_idx]);
+        for (var i = 0u; i < kSgMatPerSgM; i++) {
+          let acc_idx = i * kSgMatCountN + sg_mat_n_idx;
+          sg_mat_acc[acc_idx] = subgroupMatrixMultiplyAccumulate(sg_mat_a[i], sg_mat_b, sg_mat_acc[acc_idx]);
+        }
       }
     }
     workgroupBarrier();
   }
 
-  // Write out one subgroup-matrix column at a time: each subgroup stores its accumulator for the
+  // Write out one subgroup-matrix column at a time: each subgroup stores its accumulators for the
   // column, then the workgroup scales and writes the [kTileM, kSgMatDimN] block.
-  let result_store_base = sg_idx * kSgMatDimM * kSgMatDimN;
+  let result_store_base = sg_idx * kSgMatPerSgM * kSgMatDimM * kSgMatDimN;
   for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
     if (sg_mat_n_idx > 0u) {
       workgroupBarrier();  // The previous column has been read out.
     }
-    subgroupMatrixStore<row_major>(&result_i32, result_store_base, sg_mat_acc[sg_mat_n_idx], kSgMatDimN);
+    for (var i = 0u; i < kSgMatPerSgM; i++) {
+      subgroupMatrixStore<row_major>(&result_i32, result_store_base + i * kSgMatDimM * kSgMatDimN,
+                                     sg_mat_acc[i * kSgMatCountN + sg_mat_n_idx], kSgMatDimN);
+    }
     workgroupBarrier();
 
     for (var i = local_idx; i < kTileM * kSgMatDimN; i += workgroup_size_x) {

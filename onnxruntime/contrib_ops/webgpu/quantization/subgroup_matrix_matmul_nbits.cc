@@ -148,6 +148,9 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
                              WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
 }
 
+// Subgroups per workgroup of the int8 8x16x32 kernel. Each subgroup computes tile_m / (sg_mat_m * 8) row blocks.
+constexpr uint32_t kInt8Subgroups = 8;
+
 Status GenerateShaderCode8x16x32(ShaderHelper& shader,
                                  const ShaderVariableHelper& b,
                                  const ShaderVariableHelper& scales_b,
@@ -160,6 +163,7 @@ Status GenerateShaderCode8x16x32(ShaderHelper& shader,
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, config.K),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_m, config.M),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
+                             WGSL_TEMPLATE_PARAMETER(subgroup_m_blocks, tile_m / (config.M * kInt8Subgroups)),
                              WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                              WGSL_TEMPLATE_PARAMETER(tile_m, tile_m),
                              WGSL_TEMPLATE_PARAMETER(tile_n, tile_n),
@@ -265,19 +269,22 @@ struct MatMulNBitsTiling {
   uint32_t workgroup_size;
 };
 
-// Workgroup tile of the int8 8x16x32 kernel. Staging 64 K-elements of B per barrier pair halves the per-step
-// overhead of a 32-element step. Its workgroup memory (one K step of B plus one [64, 16] int32 result column,
-// 8 KB) is within the 16 KB every WebGPU device provides.
-constexpr uint32_t kInt8TileM = 64;
+// Workgroup tile of the int8 8x16x32 kernel. For M > kInt8SmallMaxM each subgroup computes two 8-row blocks
+// (a 128x64 tile), so every B subgroup matrix loaded from workgroup memory feeds two multiply-accumulates.
+// Smaller M uses one block (64x64), where a second block would be padding. Staging 64 K-elements of B per barrier
+// pair halves the per-step overhead of a 32-element step. Workgroup memory (one K step of B plus one
+// [tile_m, 16] int32 result column, at most 12 KB) is within the 16 KB every WebGPU device provides.
+constexpr uint32_t kInt8SmallMaxM = 64;
 constexpr uint32_t kInt8TileN = 64;
 constexpr uint32_t kInt8TileK = 64;
 // An int32 accumulator sums K products of magnitude at most 127 * 128, which cannot overflow up to this K.
 constexpr uint32_t kInt8MaxK = 131072;
 // Workgroups sharing an N-tile run close together, so the whole int8 A of a dispatch is re-read once per N-tile.
 // Large-M inputs are split into dispatches over even ranges of M-tiles whose A stays within this size, so the
-// re-reads hit the cache. Each extra dispatch has a fixed cost that grows with K, so a segment never has fewer
-// than kInt8MinSegmentMTiles M-tiles: for long K, fewer and larger segments are faster even though their A no
-// longer fits. Measured on Intel Arc B390 (Vulkan) for K = 3840, 10240 and 32768.
+// re-reads hit the cache. Each extra dispatch has a fixed cost that grows with K and with the work per
+// workgroup, so a segment never has fewer than kInt8MinSegmentMTiles M-tiles (counted in tiles, not rows: with
+// 128-row tiles, 16 tiles beat 8 by 18% at K = 32768). For long K, fewer and larger segments are faster even
+// though their A no longer fits. Measured on Intel Arc B390 (Vulkan) for K = 3840, 10240 and 32768.
 constexpr uint64_t kInt8MaxSegmentABytes = 12'000'000;
 constexpr uint64_t kInt8MinSegmentMTiles = 16;
 
@@ -286,7 +293,8 @@ MatMulNBitsTiling SelectMatMulNBitsTiling(const SubgroupMatrixConfig& config,
   if (config.Is(8, 16, 32)) {
     // The K loop does not mask a partial K step. K is a multiple of 32.
     const uint32_t tile_k = K % kInt8TileK == 0 ? kInt8TileK : 32;
-    return {kInt8TileM, kInt8TileN, tile_k, kInt8TileM / config.M * config.subgroupSize};
+    const uint32_t row_blocks = M > kInt8SmallMaxM ? 2 : 1;
+    return {kInt8Subgroups * config.M * row_blocks, kInt8TileN, tile_k, kInt8Subgroups * config.subgroupSize};
   }
   if (config.Is(8, 16, 16)) {
     if (!has_bias) {
