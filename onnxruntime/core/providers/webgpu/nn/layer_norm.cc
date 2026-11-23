@@ -220,59 +220,59 @@ Status LayerNormProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                 << "  }\n";
     }
   } else {
+    // kThreadsPerRow threads normalize one row, so a workgroup covers workgroup_size_x / kThreadsPerRow rows.
+    // Each thread strides through the row so that neighboring threads read neighboring vectors.
     shader.AdditionalImplementation()
         << "alias f32_val_t = " << (components == 4 ? "vec4<f32>" : (components == 2 ? "vec2<f32>" : "f32")) << ";\n"
-        << "var<workgroup> sum_shared : array<f32_val_t, workgroup_size_x>;\n"
-        << "var<workgroup> sum_squared_shared : array<f32_val_t, workgroup_size_x>;\n";
+        << "const kThreadsPerRow : u32 = " << threads_per_row_ << "u;\n"
+        << "var<workgroup> sum_shared : array<f32, workgroup_size_x>;\n"
+        << "var<workgroup> sum_squared_shared : array<f32, workgroup_size_x>;\n";
 
     shader.MainFunctionBody()
-        << "let ix = local_idx;\n"
-        << "let iy = workgroup_idx;\n"
-        << (fp32_normalization_ ? "if (iy >= uniforms.norm_count) { return; }\n" : "")
-        << "let norm_size_vectorized: u32 = uniforms.norm_size / uniforms.components;\n"
-        << "var stride = norm_size_vectorized / workgroup_size_x;\n"
-        << "let offset = ix * stride + iy * norm_size_vectorized;\n"
-        << "let offset1d = stride * ix;\n"
-        << "sum_shared[ix] = f32_val_t(0);\n"
-        << "sum_squared_shared[ix] = f32_val_t(0);\n"
-        << "if (ix == workgroup_size_x - 1) {\n"
-        << " stride = norm_size_vectorized - stride * ix;\n"
+        << "let lane = local_idx % kThreadsPerRow;\n"
+        << "let row = workgroup_idx * (workgroup_size_x / kThreadsPerRow) + local_idx / kThreadsPerRow;\n"
+        << "let row_valid = row < uniforms.norm_count;\n"
+        << "let row_offset = row * uniforms.norm_size_vectorized;\n"
+        << "var sum = f32_val_t(0);\n"
+        << "var sum_squared = f32_val_t(0);\n"
+        << "if (row_valid) {\n"
+        << "  for (var i = lane; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {\n"
+        << "    let f32_value = f32_val_t(" << x.GetByOffset("row_offset + i") << ");\n"
+        << "    sum += f32_value;\n"
+        << "    sum_squared += f32_value * f32_value;\n"
+        << "  }\n"
         << "}\n"
-        << "for (var i: u32 = 0; i < stride; i++) {\n"
-        << " let input_value = " << x.GetByOffset("offset + i") << ";\n"
-        << " let f32_value = f32_val_t(input_value);\n"
-        << " sum_shared[ix] += f32_value;\n"
-        << " sum_squared_shared[ix] += f32_value * f32_value;\n"
-        << "}\n"
+        << "sum_shared[local_idx] = " << SumVector("sum", components) << ";\n"
+        << "sum_squared_shared[local_idx] = " << SumVector("sum_squared", components) << ";\n"
         << "workgroupBarrier();\n"
-        << "var reduce_size : u32 = workgroup_size_x;\n"
-        << "for (var curr_size = reduce_size >> 1;  curr_size > 0; curr_size = reduce_size >> 1) {\n"
-        << " reduce_size = curr_size + (reduce_size & 1);\n"
-        << " if (ix < curr_size) {\n"
-        << "  sum_shared[ix] += sum_shared[ix + reduce_size];\n"
-        << "  sum_squared_shared[ix] += sum_squared_shared[ix + reduce_size];\n"
-        << " }\n"
-        << " workgroupBarrier();\n"
+        << "for (var reduce_size = kThreadsPerRow >> 1; reduce_size > 0; reduce_size >>= 1) {\n"
+        << "  if (lane < reduce_size) {\n"
+        << "    sum_shared[local_idx] += sum_shared[local_idx + reduce_size];\n"
+        << "    sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];\n"
+        << "  }\n"
+        << "  workgroupBarrier();\n"
         << "}\n"
-        << "let sum = sum_shared[0];\n"
-        << "let square_sum = sum_squared_shared[0];\n"
-        << "let mean = " << SumVector("sum", components) << " / f32(uniforms.norm_size);\n"
-        << "let inv_std_dev = inverseSqrt(" << SumVector("square_sum", components) << " / f32(uniforms.norm_size) + uniforms.epsilon);\n"
-        << "for (var i: u32 = 0; i < stride; i++) {\n"
-        << " let output_value = " << output_expression(x.GetByOffset("offset + i"), "offset1d + i") << ";\n"
-        << " " << y.SetByOffset("offset + i", "output_value") << "\n"
-        << "};\n";
+        << "let row_first_thread = local_idx - lane;\n"
+        << "let mean = sum_shared[row_first_thread] / f32(uniforms.norm_size);\n"
+        << "let inv_std_dev = inverseSqrt(sum_squared_shared[row_first_thread] / f32(uniforms.norm_size) + "
+           "uniforms.epsilon);\n"
+        << "if (row_valid) {\n"
+        << "  for (var i = lane; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {\n"
+        << "    let output_value = " << output_expression(x.GetByOffset("row_offset + i"), "i") << ";\n"
+        << "    " << y.SetByOffset("row_offset + i", "output_value") << "\n"
+        << "  }\n";
 
     if (has_mean_output_) {
-      shader.MainFunctionBody() << "if (ix == 0) {\n"
-                                << "  " << mean_output->SetByOffset("iy", "mean") << "\n"
-                                << "}\n";
+      shader.MainFunctionBody() << "  if (lane == 0) {\n"
+                                << "    " << mean_output->SetByOffset("row", "mean") << "\n"
+                                << "  }\n";
     }
     if (has_inv_std_dev_output_) {
-      shader.MainFunctionBody() << "if (ix == 0) {\n"
-                                << "  " << inv_std_dev_output->SetByOffset("iy", "inv_std_dev") << "\n"
-                                << "}\n";
+      shader.MainFunctionBody() << "  if (lane == 0) {\n"
+                                << "    " << inv_std_dev_output->SetByOffset("row", "inv_std_dev") << "\n"
+                                << "  }\n";
     }
+    shader.MainFunctionBody() << "}\n";
   }
 
   return Status::OK();
@@ -317,6 +317,15 @@ Status LayerNorm<simplified>::ComputeInternal(onnxruntime::webgpu::ComputeContex
                              simplified, y, mean, inv_std_dev);
 }
 
+uint32_t GetLayerNormThreadsPerRow(uint32_t norm_size_vectorized) {
+  // About four vectors per thread, as a power of two no larger than the workgroup.
+  uint32_t threads = 1;
+  while (threads < WORKGROUP_SIZE && threads * 4 < norm_size_vectorized) {
+    threads *= 2;
+  }
+  return threads;
+}
+
 Status RunLayerNormProgram(ComputeContext& context,
                            const Tensor* x,
                            const Tensor* scale,
@@ -338,11 +347,14 @@ Status RunLayerNormProgram(ComputeContext& context,
   // Check if we should use split norm dimension optimization
   const bool split_norm_dim = norm_size % 512 == 0 && norm_count == 1;
 
+  // Only the simplified, non-split shader shares workgroups between rows.
+  const uint32_t threads_per_row =
+      simplified && !split_norm_dim ? GetLayerNormThreadsPerRow(norm_size_vectorized) : uint32_t{WORKGROUP_SIZE};
   LayerNormProgram program{bias != nullptr, simplified, mean != nullptr, inv_std_dev != nullptr,
-                           split_norm_dim, fp32_normalization};
+                           split_norm_dim, fp32_normalization, threads_per_row};
 
   // Output count alone cannot distinguish mean-only from inverse-standard-deviation-only.
-  program.CacheHint(components, simplified, split_norm_dim, fp32_normalization, mean != nullptr)
+  program.CacheHint(components, simplified, split_norm_dim, fp32_normalization, mean != nullptr, threads_per_row)
       .AddInputs({{x, ProgramTensorMetadataDependency::Type, GetOverrideShape(x->Shape(), components), components}})
       .AddInputs(
           {{scale, ProgramTensorMetadataDependency::Type, GetOverrideShape(scale->Shape(), components), components}})
@@ -369,7 +381,7 @@ Status RunLayerNormProgram(ComputeContext& context,
     program.SetDispatchGroupSize(dispatch_size_x, 1, 1)
         .SetWorkgroupSize(workgroup_size_x);
   } else {
-    program.SetDispatchGroupSize(norm_count);
+    program.SetDispatchGroupSize(CeilDiv(norm_count, uint32_t{WORKGROUP_SIZE} / threads_per_row));
   }
 
   if (bias != nullptr) {

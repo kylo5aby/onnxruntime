@@ -152,6 +152,18 @@ TEST(CudaKernelTest, SimplifiedLayerNorm_LargeSizeTensor) {
   TestLayerNorm(X_dims, SIMPLIFIED_LAYER_NORM_OP, k_epsilon_default);
 }
 
+// Short rows, as in per-head Q/K normalization. The row count is not a multiple of the rows a WebGPU workgroup
+// normalizes together, so the last workgroup is partly empty.
+TEST(CudaKernelTest, SimplifiedLayerNorm_ShortRows) {
+  std::vector<int64_t> X_dims{3, 7, 128};
+  TestLayerNorm(X_dims, SIMPLIFIED_LAYER_NORM_OP, k_epsilon_default);
+}
+
+TEST(CudaKernelTest, SimplifiedLayerNorm_VeryShortRows) {
+  std::vector<int64_t> X_dims{5, 13, 6};
+  TestLayerNorm(X_dims, SIMPLIFIED_LAYER_NORM_OP, k_epsilon_default);
+}
+
 // LayerNormalization is an ONNX operator in opset 17. It uses the same implementation so this is just a sanity check.
 TEST(CudaKernelTest, LayerNorm_SmallSizeTensor_Opset17) {
   const std::vector<int64_t> X_dims{4, 20, 128};

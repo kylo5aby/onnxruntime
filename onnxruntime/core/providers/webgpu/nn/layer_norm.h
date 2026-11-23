@@ -13,14 +13,15 @@ class LayerNormProgram final : public Program<LayerNormProgram> {
  public:
   LayerNormProgram(bool has_bias, bool simplified, bool has_mean_output,
                    bool has_inv_std_dev_output, bool split_norm_dim = false,
-                   bool fp32_normalization = false)
+                   bool fp32_normalization = false, uint32_t threads_per_row = uint32_t{WORKGROUP_SIZE})
       : Program{"LayerNorm"},
         has_bias_{has_bias},
         simplified_{simplified},
         has_mean_output_{has_mean_output},
         has_inv_std_dev_output_{has_inv_std_dev_output},
         split_norm_dim_{split_norm_dim},
-        fp32_normalization_{fp32_normalization} {}
+        fp32_normalization_{fp32_normalization},
+        threads_per_row_{threads_per_row} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -37,7 +38,12 @@ class LayerNormProgram final : public Program<LayerNormProgram> {
   bool has_inv_std_dev_output_;
   bool split_norm_dim_;
   bool fp32_normalization_;
+  uint32_t threads_per_row_;
 };
+
+// Threads that share one row in the simplified (RMS) LayerNormProgram. Short rows get fewer threads so that one
+// workgroup normalizes several rows. The result divides WORKGROUP_SIZE.
+uint32_t GetLayerNormThreadsPerRow(uint32_t norm_size_vectorized);
 
 template <bool simplified>
 class LayerNorm final : public WebGpuKernel {

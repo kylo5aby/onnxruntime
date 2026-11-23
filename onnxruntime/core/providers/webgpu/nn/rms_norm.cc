@@ -71,10 +71,13 @@ Status RMSNorm::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) co
   const bool split_norm_dim = norm_size % 512 == 0 && norm_count == 1;
 
   // Reuse LayerNormProgram with simplified=true, has_bias=false, no mean output
+  const uint32_t threads_per_row =
+      split_norm_dim ? uint32_t{WORKGROUP_SIZE} : GetLayerNormThreadsPerRow(norm_size_vectorized);
   LayerNormProgram program{/*has_bias=*/false, /*simplified=*/true, /*has_mean_output=*/false,
-                           /*has_inv_std_dev_output=*/inv_std_dev != nullptr, split_norm_dim};
+                           /*has_inv_std_dev_output=*/inv_std_dev != nullptr, split_norm_dim,
+                           /*fp32_normalization=*/false, threads_per_row};
 
-  program.CacheHint(components, /*simplified=*/true, split_norm_dim)
+  program.CacheHint(components, /*simplified=*/true, split_norm_dim, threads_per_row)
       .AddInputs({{x, ProgramTensorMetadataDependency::Type, GetOverrideShape(x->Shape(), components), components}})
       .AddInputs(
           {{scale, ProgramTensorMetadataDependency::Type, GetOverrideShape(scale->Shape(), components), components}})
@@ -101,7 +104,7 @@ Status RMSNorm::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) co
     program.SetDispatchGroupSize(dispatch_size_x, 1, 1)
         .SetWorkgroupSize(workgroup_size_x);
   } else {
-    program.SetDispatchGroupSize(norm_count);
+    program.SetDispatchGroupSize(CeilDiv(norm_count, uint32_t{WORKGROUP_SIZE} / threads_per_row));
   }
 
   if (inv_std_dev != nullptr) {
