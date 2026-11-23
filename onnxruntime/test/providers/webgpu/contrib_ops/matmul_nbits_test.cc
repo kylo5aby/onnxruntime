@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -190,17 +191,42 @@ void RunPerChannelSubgroupMatrixInt8Test(int64_t bits, int64_t M, int64_t N, int
   }
   test.AddOutput<T>("Y", {M, N}, expected.data(), expected.size());
 
+  struct DispatchLog {
+    std::mutex mutex;
+    std::string all_programs;
+    std::string int8_programs;
+  } dispatch_log;
+
   SessionOptions options;
   options.use_per_session_threads = false;
   options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+  options.user_logging_param = &dispatch_log;
+  options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
+                                     const char*, const char* message) {
+    if (message == nullptr) {
+      return;
+    }
+    const std::string_view text{message};
+    if (text.find("Starting program \"") != 0) {
+      return;
+    }
+    auto& log = *static_cast<DispatchLog*>(param);
+    std::lock_guard lock{log.mutex};
+    log.all_programs.append(text);
+    log.all_programs.push_back('\n');
+    if (text.find("SubgroupMatrixMatMulNBitsInt8") != std::string_view::npos) {
+      log.int8_programs.append(text);
+      log.int8_programs.push_back('\n');
+    }
+  };
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   // The dispatch assertion prevents a fallback kernel from hiding failures in the int8 kernel.
-  testing::internal::CaptureStderr();
   test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
-  const auto logs = testing::internal::GetCapturedStderr();
-  EXPECT_NE(logs.find("SubgroupMatrixMatMulNBitsInt8"), std::string::npos) << logs;
+  EXPECT_FALSE(dispatch_log.int8_programs.empty()) << dispatch_log.all_programs;
   for (std::string_view dispatch : expected_dispatches) {
-    EXPECT_NE(logs.find(dispatch), std::string::npos) << dispatch << ' ' << logs;
+    EXPECT_NE(dispatch_log.int8_programs.find(dispatch), std::string::npos)
+        << dispatch << '\n'
+        << dispatch_log.int8_programs;
   }
 }
 

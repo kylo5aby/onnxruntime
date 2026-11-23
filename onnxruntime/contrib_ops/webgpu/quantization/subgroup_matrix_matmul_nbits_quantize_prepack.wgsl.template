@@ -23,6 +23,11 @@ var<workgroup> partial_max : array<f32, workgroup_size_x>;
 
 $MAIN {
   let row = workgroup_idx;
+  // The dispatch may be padded beyond M.
+  if (row >= uniforms.M) {
+    return;
+  }
+
   let words_per_row = uniforms.K / 4;
   let in_offset = row * words_per_row;
 
@@ -33,11 +38,6 @@ $MAIN {
   }
   partial_max[local_idx] = local_max;
   workgroupBarrier();
-
-  // The dispatch may be padded beyond M.
-  if (row >= uniforms.M) {
-    return;
-  }
 
   var row_max = 0.0;
   for (var i = 0u; i < workgroup_size_x; i++) {
