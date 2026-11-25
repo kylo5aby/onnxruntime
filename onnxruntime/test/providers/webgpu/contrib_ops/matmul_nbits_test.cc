@@ -244,17 +244,22 @@ TEST(WebGpuMatMulNBitsTest, Float16_Int8_NarrowDP4AAccumulation) {
   RunFloat16NarrowDP4AAccumulationTest(8);
 }
 
-// M and N span two workgroup tiles each, with partial last tiles.
+// M and N span two workgroup tiles each (128x64 for M > 64), with partial last tiles.
 TEST(WebGpuMatMulNBitsTest, Float16_Int8_PerChannelSubgroupMatrixInt8) {
-  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(8, 70, 80, 128, false);
+  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(8, 200, 80, 128, false, {"(2, 2, 1)"});
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_Int4_PerChannelSubgroupMatrixInt8) {
-  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(4, 70, 80, 128, false);
+  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(4, 200, 80, 128, false, {"(2, 2, 1)"});
 }
 
 TEST(WebGpuMatMulNBitsTest, Float32_Int8_PerChannelSubgroupMatrixInt8Bias) {
-  RunPerChannelSubgroupMatrixInt8Test<float>(8, 70, 80, 128, true);
+  RunPerChannelSubgroupMatrixInt8Test<float>(8, 200, 80, 128, true, {"(2, 2, 1)"});
+}
+
+// M <= 64 uses the 64x64 tile. Covers its partial M-tile.
+TEST(WebGpuMatMulNBitsTest, Float16_Int8_PerChannelSubgroupMatrixInt8SmallM) {
+  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(8, 50, 80, 128, false);
 }
 
 // The WebGPU EP accepts a block_size that is not a power of two. K = 96 runs 32-element K steps,
@@ -269,16 +274,16 @@ TEST(WebGpuMatMulNBitsTest, Float16_Int4_PerChannelSubgroupMatrixInt8NonPowerOfT
   RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(4, 8, 16, 192, true);
 }
 
-// The int8 A of 64 x 8192 bytes per M-tile allows 22 M-tiles per dispatch, so 24 M-tiles run as two
+// The int8 A of 128 x 4096 bytes per M-tile allows 22 M-tiles per dispatch, so 24 M-tiles run as two
 // dispatches of 12.
 TEST(WebGpuMatMulNBitsTest, Float32_Int8_PerChannelSubgroupMatrixInt8Segmented) {
-  RunPerChannelSubgroupMatrixInt8Test<float>(8, 1477, 16, 8192, false, {"(1, 12, 1)"});
+  RunPerChannelSubgroupMatrixInt8Test<float>(8, 2949, 16, 4096, false, {"(1, 12, 1)"});
 }
 
-// At K = 16384 the A size would allow only 11 M-tiles per dispatch; the 16 M-tile minimum applies instead,
-// so 21 M-tiles run as dispatches of 11 and 10.
+// At K = 8192 the A size would allow only 11 M-tiles per dispatch; the 16 M-tile minimum applies instead,
+// so 17 M-tiles run as dispatches of 9 and 8.
 TEST(WebGpuMatMulNBitsTest, Float32_Int8_PerChannelSubgroupMatrixInt8SegmentedLongK) {
-  RunPerChannelSubgroupMatrixInt8Test<float>(8, 1285, 16, 16384, false, {"(1, 11, 1)", "(1, 10, 1)"});
+  RunPerChannelSubgroupMatrixInt8Test<float>(8, 2117, 16, 8192, false, {"(1, 9, 1)", "(1, 8, 1)"});
 }
 
 }  // namespace test
