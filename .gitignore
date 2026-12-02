@@ -2,6 +2,14 @@
 build.*/
 build
 build_*/
+build-webgpu-vk-i8pc
+build-webgpu-vk-i8pc*/
+build-webgpu-vk-main
+build-webgpu-vk-main*/
+build_webgpu-web-NOV-11
+build_webgpu-web-NOV-11*/
+build-wheel-agility-Nov-17
+build-wheel-agility-Nov-17*/
 .build_debug/*
 .build_release/*
 distribute/*
