@@ -476,6 +476,13 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
     num_segments = static_cast<uint32_t>(CeilDiv(uint64_t{num_M_tile}, max_segment_m_tiles));
   }
   const uint32_t m_tiles_per_segment = CeilDiv(num_M_tile, num_segments);
+  // K-elements per B row. The int8 kernel accepts one block per column padded beyond K.
+  uint32_t b_row_k = K;
+  if (is_int8) {
+    b_row_k = static_cast<uint32_t>(b->Shape().SizeFromDimension(1) * 8 / nbits);
+    ORT_RETURN_IF_NOT(b->Shape().NumDimensions() == 3 && b->Shape()[0] == N && b_row_k >= K && b_row_k % 32 == 0,
+                      "Unexpected B shape for the int8 subgroup matrix MatMulNBits: ", b->Shape());
+  }
   auto run_matmul = [&](uint32_t m_tile_offset, uint32_t segment_m_tiles) -> Status {
     SubgroupMatrixMatMulNBitsProgram matmul_program{nbits, config, tile_m, tile_n, tile_size_k,
                                                     has_zero_points, has_bias, has_weight_idx,
@@ -493,7 +500,7 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
     matmul_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
                               {b, ProgramTensorMetadataDependency::TypeAndRank, input_b_components},
                               {scales, ProgramTensorMetadataDependency::TypeAndRank, 1}})
-        .AddUniformVariables({{M}, {N}, {K}, {zero_blocks_per_col}, {num_N_tile}, {segment_m_tiles}, {weight_index}, {m_tile_offset}})
+        .AddUniformVariables({{M}, {N}, {K}, {zero_blocks_per_col}, {num_N_tile}, {segment_m_tiles}, {weight_index}, {m_tile_offset}, {b_row_k}})
         .AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank, y_shape, 1})
         .CacheHint(nbits,
                    static_cast<uint32_t>(config.componentType),
@@ -596,8 +603,11 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
   config.reset();
 
   // Subgroup matrix kernels only support 4-bit/8-bit quantization, with block_size 32 or with
-  // one block per column for the int8 kernel.
-  const bool int8_per_channel = allow_int8_per_channel && block_size != 32 && block_size == K;
+  // one block per column for the int8 kernel. That block is either K wide or K padded up to the next
+  // power of two, as some exporters emit for CPU EP compatibility; the padding is never read.
+  // block_size < 2 * K excludes block_size == K * N (one scale for the whole matrix).
+  const bool int8_per_channel = allow_int8_per_channel && block_size != 32 && block_size >= K &&
+                                block_size < 2 * K && block_size % 32 == 0;
   if (!((nbits == 4 || nbits == 8) && (block_size == 32 || int8_per_channel))) {
     return false;
   }
