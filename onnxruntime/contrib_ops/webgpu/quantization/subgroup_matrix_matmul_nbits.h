@@ -50,7 +50,8 @@ class SubgroupMatrixMatMulNBitsProgram final : public Program<SubgroupMatrixMatM
       {"num_N_tile", ProgramUniformVariableDataType::Uint32},
       {"num_M_tile", ProgramUniformVariableDataType::Uint32},
       {"weight_idx", ProgramUniformVariableDataType::Uint32},
-      {"m_tile_offset", ProgramUniformVariableDataType::Uint32});
+      {"m_tile_offset", ProgramUniformVariableDataType::Uint32},
+      {"b_row_k", ProgramUniformVariableDataType::Uint32});
 
  private:
   uint32_t nbits_;
@@ -98,7 +99,8 @@ Status ApplySubgroupMatrixMatMulNBitsQLoRA(
     const SubgroupMatrixConfig& down_config,
     onnxruntime::webgpu::ComputeContext& context, Tensor* t, Tensor* y);
 
-// allow_int8_per_channel lets weights with one scale per column (block_size == K) select the int8
+// allow_int8_per_channel lets weights with one scale per column (one block of K, or of K padded up to
+// the next power of two) select the int8
 // kernel. That kernel supports neither zero points, stacked weights nor QLoRA, so only callers
 // without them may set it.
 bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& context,

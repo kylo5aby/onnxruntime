@@ -3,7 +3,8 @@
 
 // SubgroupMatrix matmul_nbits kernel for int8 subgroup matrices with int32 accumulation.
 //
-// Handles weights with one scale per output column (block_size == K) and the default zero point.
+// Handles weights with one scale per output column and the default zero point. The single block of a
+// column may be padded beyond K (uniforms.b_row_k); the padding is never read.
 // With one scale per row of A and one per column of B, the integer products are accumulated over
 // the whole of K and scaled once at write-out:
 //   y[m, n] = scale_a[m] * scale_b[n] * sum_k(a_i8[m, k] * (b[n, k] - zero_point))
@@ -67,9 +68,9 @@ var<workgroup> tile_b : array<u32, kTileN * kWordsPerTileK>;
 // Writing the tile out one column at a time keeps workgroup memory small, which raises occupancy.
 var<workgroup> result_i32 : array<i32, kTileM * kSgMatDimN>;
 
-// B holds one quantization block per row.
+// B holds one quantization block of uniforms.b_row_k elements per row.
 fn load_b(row : u32, pack_idx : u32) -> PackT {
-  return input_b.getByOffset(row * (uniforms.K / kElementsPerPack) + pack_idx);
+  return input_b.getByOffset(row * (uniforms.b_row_k / kElementsPerPack) + pack_idx);
 }
 
 // Subtracts the default zero point and returns the eight int8 values of a pack in K order.

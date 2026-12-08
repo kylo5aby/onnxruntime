@@ -98,12 +98,14 @@ void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
   test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
 }
 
-// Runs MatMulNBits with one quantization block per column (block_size == K) and requires the
-// int8 subgroup-matrix kernel to handle it. Each entry of expected_dispatches must appear in the
+// Runs MatMulNBits with one quantization block per column and requires the int8 subgroup-matrix kernel
+// to handle it. The block is K wide unless block_size is given; a wider block is padded with values
+// that would change the result if they were read. Each entry of expected_dispatches must appear in the
 // logged dispatch sizes, e.g. "(1, 7, 1)".
 template <typename T>
 void RunPerChannelSubgroupMatrixInt8Test(int64_t bits, int64_t M, int64_t N, int64_t K, bool has_bias,
-                                         std::initializer_list<std::string_view> expected_dispatches = {}) {
+                                         std::initializer_list<std::string_view> expected_dispatches = {},
+                                         int64_t block_size = 0) {
   auto provider = DefaultWebGpuExecutionProvider();
   if (!provider) {
     GTEST_SKIP() << "WebGPU execution provider is unavailable.";
@@ -125,14 +127,22 @@ void RunPerChannelSubgroupMatrixInt8Test(int64_t bits, int64_t M, int64_t N, int
     GTEST_SKIP() << "Requires the int8 8x16x32 subgroup-matrix configuration.";
   }
 
+  if (block_size == 0) {
+    block_size = K;
+  }
   const int64_t values_per_byte = 8 / bits;
-  const int64_t blob_size = K / values_per_byte;
+  const int64_t blob_size = block_size / values_per_byte;
   const int32_t zero_point = 1 << (bits - 1);
   const int64_t quantized_range = int64_t{1} << bits;
   InlinedVector<int32_t> a_values(static_cast<size_t>(M * K));
   InlinedVector<int32_t> weights(static_cast<size_t>(N * K));
   InlinedVector<T> a(static_cast<size_t>(M * K));
   InlinedVector<uint8_t> packed_weights(static_cast<size_t>(N * blob_size), 0);
+  for (int64_t n = 0; n < N; ++n) {
+    for (int64_t byte = K / values_per_byte; byte < blob_size; ++byte) {
+      packed_weights[n * blob_size + byte] = 0xA5;
+    }
+  }
   InlinedVector<T> scales(static_cast<size_t>(N));
   InlinedVector<T> bias(static_cast<size_t>(N));
   InlinedVector<T> expected(static_cast<size_t>(M * N));
@@ -156,7 +166,7 @@ void RunPerChannelSubgroupMatrixInt8Test(int64_t bits, int64_t M, int64_t N, int
     for (int64_t k = 0; k < K; ++k) {
       const auto quantized = static_cast<int32_t>((n * 5 + k * 3) % quantized_range);
       weights[n * K + k] = quantized - zero_point;
-      packed_weights[(n * K + k) / values_per_byte] |=
+      packed_weights[n * blob_size + k / values_per_byte] |=
           static_cast<uint8_t>(quantized << ((k % values_per_byte) * bits));
     }
   }
@@ -179,7 +189,7 @@ void RunPerChannelSubgroupMatrixInt8Test(int64_t bits, int64_t M, int64_t N, int
   test.AddAttribute<int64_t>("K", K);
   test.AddAttribute<int64_t>("N", N);
   test.AddAttribute<int64_t>("bits", bits);
-  test.AddAttribute<int64_t>("block_size", K);
+  test.AddAttribute<int64_t>("block_size", block_size);
   test.AddAttribute<int64_t>("accuracy_level", 4);
   test.AddInput<T>("A", {M, K}, a.data(), a.size());
   test.AddInput<uint8_t>("B", {N, 1, blob_size}, packed_weights.data(), packed_weights.size(), true);
@@ -272,6 +282,22 @@ TEST(WebGpuMatMulNBitsTest, Float16_Int8_PerChannelSubgroupMatrixInt8NonPowerOfT
 TEST(WebGpuMatMulNBitsTest, Float16_Int4_PerChannelSubgroupMatrixInt8NonPowerOfTwoK) {
   RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(4, 8, 16, 96, true);
   RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(4, 8, 16, 192, true);
+}
+
+// One block per column padded to the next power of two (K = 96 -> 128, K = 192 -> 256, K = 2560 -> 4096),
+// as some exporters emit for CPU EP compatibility.
+TEST(WebGpuMatMulNBitsTest, Float16_Int8_PerChannelSubgroupMatrixInt8PaddedBlock) {
+  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(8, 200, 80, 96, true, {"(2, 2, 1)"}, 128);
+  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(8, 8, 16, 192, false, {}, 256);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_Int4_PerChannelSubgroupMatrixInt8PaddedBlock) {
+  RunPerChannelSubgroupMatrixInt8Test<MLFloat16>(4, 200, 80, 96, true, {"(2, 2, 1)"}, 128);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float32_PerChannelSubgroupMatrixInt8PaddedBlockLongK) {
+  RunPerChannelSubgroupMatrixInt8Test<float>(8, 130, 40, 2560, false, {"(1, 2, 1)"}, 4096);
+  RunPerChannelSubgroupMatrixInt8Test<float>(4, 130, 40, 2560, false, {"(1, 2, 1)"}, 4096);
 }
 
 // The int8 A of 128 x 4096 bytes per M-tile allows 22 M-tiles per dispatch, so 24 M-tiles run as two
