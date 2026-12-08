@@ -152,8 +152,10 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
   // Indirect expert weights can differ by row, so they also require the row-wise kernel.
   const bool use_k_parallel_program = use_k_parallel || has_weight_idx_indirect;
   const bool is_qualcomm = context.AdapterInfo().vendor == std::string_view{"qualcomm"};
-  const bool per_channel = !use_k_parallel_program && block_size == K && !has_zero_points &&
-                           !has_qlora_up && !is_qualcomm && (nbits == 4 || nbits == 8);
+  // One block per column, either K wide or K padded up to the next power of two as some exporters
+  // emit for CPU EP compatibility. block_size < 2 * K excludes block_size == K * N.
+  const bool per_channel = !use_k_parallel_program && block_size >= K && block_size < 2 * K &&
+                           !has_zero_points && !has_qlora_up && !is_qualcomm && (nbits == 4 || nbits == 8);
 
   // Activation quantization. The per-channel path needs one scale per row; the blockwise
   // kernels one per 128 K elements. The two layouts are not interchangeable, so a shared
@@ -280,7 +282,8 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                             {num_M_tile},
                             {num_N_tile},
                             {zero_blocks_per_col},
-                            {weight_index}})
+                            {weight_index},
+                            {(per_channel ? block_size : K) / 16}})
       .AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank, reshaped_y_shape, static_cast<int>(kVec4Components)})
       .CacheHint("Block" + std::to_string(block_size), nbits, has_zero_points, is_qualcomm,
                  has_bias, has_weight_idx, has_weight_idx_indirect, acc_f32,

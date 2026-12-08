@@ -54,9 +54,12 @@ fn write_qlora_output(offset: u32, value: vec4<output_element_t>) {
 // this shader require A to be int8 quantized with block size 128. B is regular
 // matmulnbits input with block size 32.
 //
-// per_channel: B has one scale per column (block_size == K) and A one per row, so the
-// whole K is accumulated in int32 and both scales are applied once at the end.
-// Requires no zero points; only implemented for the 16-lane subtile layout (!is_qualcomm).
+// per_channel: B has one scale per column and A one per row, so the whole K is accumulated in
+// int32 and both scales are applied once at the end. The single block of a column may be padded
+// beyond K (uniforms.b_k16); the padding is never read. Requires no zero points; only implemented
+// for the 16-lane subtile layout (!is_qualcomm).
+// uniforms.b_k16 is the B row length in 16-value units: K / 16, or block_size / 16 for a padded
+// per-channel block.
 
 #if qc_wave128
 const tile_m = 128;
@@ -116,11 +119,11 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
 #else
         let actual_weight_idx = uniforms.weight_idx;
 #endif
-        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.K16;
-        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.K16 + kidx_v + col);
+        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.b_k16;
+        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.b_k16 + kidx_v + col);
 #else
         const actual_weight_idx : u32 = 0;
-        let b_value = b.getByOffset(b_global * uniforms.K16+kidx_v + col);
+        let b_value = b.getByOffset(b_global * uniforms.b_k16+kidx_v + col);
 #endif
 #if per_channel
         tile_B[col][row] = DequantizedFrom4BitsTo8Bits(b_value, default_zero_point);
@@ -153,12 +156,12 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
 #else
         let actual_weight_idx = uniforms.weight_idx;
 #endif
-        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.K16;
-        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.K16 + kidx_v + col);
+        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.b_k16;
+        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.b_k16 + kidx_v + col);
 #else
         const actual_weight_idx : u32 = 0;
         const b_weight_offset : u32 = 0;
-        let b_value = b.getByOffset(b_global * uniforms.K16 + kidx_v + col);
+        let b_value = b.getByOffset(b_global * uniforms.b_k16 + kidx_v + col);
 #endif
         tile_B[col][row] = AlignWithZeroPoint(b_value);
 #if !per_channel
@@ -190,12 +193,12 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
 #else
         let actual_weight_idx = uniforms.weight_idx;
 #endif
-        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.K16;
-        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.K16 + kidx_v + col);
+        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.b_k16;
+        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.b_k16 + kidx_v + col);
 #else
         const actual_weight_idx : u32 = 0;
         const b_weight_offset : u32 = 0;
-        let b_value = b.getByOffset(b_global * uniforms.K16 + kidx_v + col);
+        let b_value = b.getByOffset(b_global * uniforms.b_k16 + kidx_v + col);
 #endif
         let block_idx = kidx_v/(block_size/16);
 #if has_zero_points

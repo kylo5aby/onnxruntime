@@ -98,9 +98,14 @@ void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
 
 template <typename T>
 void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool has_bias,
-                           bool has_zero_points = false) {
+                           bool has_zero_points = false, int64_t block_size = 0) {
+  // block_size 0 means K. A wider block pads each B row with values that would change the result if read.
+  if (block_size == 0) {
+    block_size = K;
+  }
   SCOPED_TRACE(::testing::Message() << "bits=" << bits << " M=" << M << " N=" << N << " K=" << K
-                                    << " bias=" << has_bias << " zero_points=" << has_zero_points);
+                                    << " block_size=" << block_size << " bias=" << has_bias
+                                    << " zero_points=" << has_zero_points);
   auto provider = DefaultWebGpuExecutionProvider();
   if (!provider) {
     GTEST_SKIP() << "WebGPU execution provider is unavailable.";
@@ -121,7 +126,12 @@ void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool h
   const int32_t q_max = zero_point - 1;
   InlinedVector<float> a(M * K);
   InlinedVector<int32_t> b_q(N * K);
-  InlinedVector<uint8_t> packed_weights(N * K / values_per_byte, 0);
+  const int64_t blob_size = block_size / values_per_byte;
+  InlinedVector<uint8_t> packed_weights(N * blob_size, 0);
+  for (int64_t n = 0; n < N; ++n) {
+    std::fill(packed_weights.begin() + n * blob_size + K / values_per_byte,
+              packed_weights.begin() + (n + 1) * blob_size, uint8_t{0xA5});
+  }
   InlinedVector<float> scales(N);
   InlinedVector<float> bias(N);
   InlinedVector<uint8_t> zero_points(N);
@@ -152,7 +162,7 @@ void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool h
               ? static_cast<int32_t>(std::lround(next() * static_cast<float>((1 << bits) - 1)))
               : static_cast<int32_t>(std::lround((next() * 2.0f - 1.0f) * static_cast<float>(q_max))) + zero_point;
       b_q[n * K + k] = stored - column_zero_point;
-      packed_weights[(n * K + k) / values_per_byte] |=
+      packed_weights[n * blob_size + k / values_per_byte] |=
           static_cast<uint8_t>(stored << ((k % values_per_byte) * bits));
     }
   }
@@ -198,7 +208,7 @@ void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool h
   test.AddAttribute<int64_t>("K", K);
   test.AddAttribute<int64_t>("N", N);
   test.AddAttribute<int64_t>("bits", bits);
-  test.AddAttribute<int64_t>("block_size", K);
+  test.AddAttribute<int64_t>("block_size", block_size);
   test.AddAttribute<int64_t>("accuracy_level", 4);
   auto add_t = [&](const char* name, const std::vector<int64_t>& dims, const InlinedVector<float>& values,
                    bool is_initializer) {
@@ -211,7 +221,7 @@ void RunPerChannelDP4ATest(int64_t bits, int64_t M, int64_t N, int64_t K, bool h
     }
   };
   add_t("A", {M, K}, a, false);
-  test.AddInput<uint8_t>("B", {N, 1, K / values_per_byte}, packed_weights.data(), packed_weights.size(), true);
+  test.AddInput<uint8_t>("B", {N, 1, blob_size}, packed_weights.data(), packed_weights.size(), true);
   add_t("scales", {N, 1}, scales, true);
   if (has_zero_points) {
     test.AddInput<uint8_t>("zero_points", {N, 1}, zero_points.data(), zero_points.size(), true);
@@ -249,6 +259,10 @@ void RunPerChannelDP4ATests(int64_t bits) {
   RunPerChannelDP4ATest<T>(bits, 577, 144, 3840, true);
   // block_size == K with zero points must fall back to the blockwise kernel.
   RunPerChannelDP4ATest<T>(bits, 100, 80, 256, false, true);
+  // One block per column padded to the next power of two (as some exporters emit for CPU EP
+  // compatibility); the padding must not be read.
+  RunPerChannelDP4ATest<T>(bits, 100, 80, 384, true, false, 512);
+  RunPerChannelDP4ATest<T>(bits, 130, 96, 3072, false, false, 4096);
 }
 
 }  // namespace
